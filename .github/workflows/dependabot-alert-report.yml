@@ -78,8 +78,14 @@ jobs:
           # the filter is safe.
           repos=(apps platform infrastructure deployments .github)
           : > state/current.ndjson
+          : > state/skipped.txt
           for repo in "${repos[@]}"; do
-            gh api "repos/jdwlabs/${repo}/dependabot/alerts?state=open" --paginate \
+            # A repo with Dependabot alerts switched off answers 403 "Dependabot
+            # alerts are disabled for this repository". That is a setting on one
+            # repo, not a broken report, so it is skipped and named in the
+            # report and as a warning, instead of failing every other repo's
+            # count with it. Any other error still fails the job.
+            if ! alerts=$(gh api "repos/jdwlabs/${repo}/dependabot/alerts?state=open" --paginate \
               --jq ".[] | {
                 id: (\"${repo}#\" + (.number | tostring)),
                 repo: \"${repo}\",
@@ -90,10 +96,22 @@ jobs:
                 scope: (.dependency.scope // \"runtime\"),
                 summary: .security_advisory.summary,
                 url: .html_url
-              }" >> state/current.ndjson
+              }" 2> state/fetch-error.txt); then
+              if grep -q 'Dependabot alerts are disabled' state/fetch-error.txt; then
+                echo "::warning::Dependabot alerts are turned off on jdwlabs/${repo}, so its alerts are not counted. Turn them back on in that repo's security settings, or drop it from the list in dependabot-alert-report.yml."
+                echo "$repo" >> state/skipped.txt
+                continue
+              fi
+              cat state/fetch-error.txt >&2
+              exit 1
+            fi
+            if [ -n "$alerts" ]; then
+              printf '%s\n' "$alerts" >> state/current.ndjson
+            fi
           done
           jq -s 'sort_by(.id)' state/current.ndjson > state/dependabot-alert-state.json
-          echo "fetched $(jq 'length' state/dependabot-alert-state.json) open alert(s) across ${#repos[@]} repo(s)"
+          skipped_count=$(grep -c . state/skipped.txt || true)
+          echo "fetched $(jq 'length' state/dependabot-alert-state.json) open alert(s) across $(( ${#repos[@]} - skipped_count )) of ${#repos[@]} repo(s)"
 
       - name: Diff against previous state and render the report
         env:
@@ -102,9 +120,13 @@ jobs:
         run: |
           set -euo pipefail
           repos=(apps platform infrastructure deployments .github)
+          skipped=$(jq -R -s 'split("\n") | map(select(length > 0))' state/skipped.txt)
 
-          jq -s '
-            (.[0] // []) as $prev | (.[1] // []) as $curr
+          # A skipped repo's alerts from last week are left out of the diff, so
+          # they are not reported as resolved when nobody could read them.
+          jq -s --argjson skipped "$skipped" '
+            ((.[0] // []) | map(select(.repo as $r | ($skipped | index($r)) | not))) as $prev
+            | (.[1] // []) as $curr
             | ($prev | map(.id)) as $prev_ids | ($curr | map(.id)) as $curr_ids
             | {
                 new: ($curr | map(select(.id as $i | ($prev_ids | index($i)) | not))),
@@ -138,6 +160,10 @@ jobs:
             echo "| repo | critical | high | medium | low | dev-scope | runtime-scope | total |"
             echo "|---|---:|---:|---:|---:|---:|---:|---:|"
             for repo in "${repos[@]}"; do
+              if grep -qxF "$repo" state/skipped.txt; then
+                echo "| $repo | alerts turned off | | | | | | |"
+                continue
+              fi
               jq -r --arg repo "$repo" '
                 map(select(.repo == $repo)) as $r
                 | ($r | map(select(.severity=="critical")) | length) as $c
@@ -150,6 +176,11 @@ jobs:
                 | "| \($repo) | \($c) | \($h) | \($m) | \($l) | \($d) | \($rt) | \($t) |"
               ' state/dependabot-alert-state.json
             done
+
+            if [ -s state/skipped.txt ]; then
+              echo
+              echo "Not counted, because Dependabot alerts are turned off there: $(paste -sd, state/skipped.txt | sed 's/,/, /g')."
+            fi
 
             echo
             new_count=$(jq '.new | length' state/diff.json)
