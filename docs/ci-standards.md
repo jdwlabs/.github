@@ -102,7 +102,7 @@ that introduces it.
 | `security-scan.yml` | `workflow_call` | Reusable Trivy + gitleaks + binary-size scan | Not run standalone (expected). Callers: all 4 delivery repos + this repo's self-test | 08-01 |
 | `verify-pr-signatures-self.yml` | `pull_request` | Self-test caller of `verify-pr-signatures.yml` via local path | Every PR; 2026-08-21 success | 07-31 |
 | `verify-pr-signatures.yml` | `workflow_call` | Reusable commit-signature gate | Not run standalone (expected). Callers: all 4 delivery repos + this repo's self-test | 07-31 |
-| `tools-tests.yml` | `pull_request`, `push`(main) | Unit tests for `tools/` — the vendored `check-image-pins.py` and the scheduled ruleset checker, neither of which gets PR signal any other way | Every PR; new 2026-08-29 | 08-29 |
+| `tools-tests.yml` | `pull_request`, `push`(main) | Shellcheck and unit tests for `tools/` — the vendored `check-image-pins.py`, the scheduled ruleset checker and `bump-app-version.sh` (behind `actions/bump-app-version`), none of which gets PR signal any other way | Every PR; new 2026-08-29 | 08-29 |
 
 ---
 

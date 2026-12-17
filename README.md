@@ -39,6 +39,25 @@ Full inputs, callers and behaviour: [`.github/workflows/README.md`](.github/work
 
 The three scheduled workflows run here and only here — they read other repositories rather than being called by them, and none has a `pull_request` trigger, so none can become a check that blocks a merge.
 
+## Actions
+
+| Action | Purpose |
+|---|---|
+| [`actions/bump-app-version`](actions/bump-app-version/action.yml) | Bump a chart's `appVersion` in a deployments repo: mint a scoped App token at the moment of use, open a pull request through the contents API (GitHub-signed commit), wait for the ruleset's required checks, rebase-merge with retries and confirm the bump reached `main` |
+
+```yaml
+- uses: jdwlabs/.github/actions/bump-app-version@<full-sha> # main as of YYYY-MM-DD
+  with:
+    chart-path: charts/web/Chart.yaml
+    version: ${{ needs.release.outputs.version }}
+    project-name: web
+    deployments-repo: acme/deployments
+    app-id: ${{ secrets.RELEASE_APP_ID }}
+    app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+```
+
+Optional inputs: `checks-timeout` (900 s), `verify-timeout` (600 s, `0` skips) and `dry-run` (`true` shows the diff and stops). The App needs contents and pull-request write on the deployments repo and must be installed there; never pass `GITHUB_TOKEN`. The script is [`tools/bump-app-version.sh`](tools/bump-app-version.sh), tested by `tools-tests.yml`.
+
 ## Org configuration
 
 | Path | Purpose |
