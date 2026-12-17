@@ -53,6 +53,10 @@ FAKE_GH = textwrap.dedent(
         return base64.b64encode(text.encode()).decode()
 
 
+    if "BUMP_APP_PRIVATE_KEY" in os.environ or os.environ.get("GH_TOKEN") != "ghs_faketokenvalue123":
+        sys.stderr.write("fake gh: private key leaked into env or wrong token\\n")
+        sys.exit(97)
+
     joined = " ".join(args)
     merged = (state / "merged").exists() or scenario.get("pr_state") == "MERGED"
 
@@ -62,9 +66,12 @@ FAKE_GH = textwrap.dedent(
         if endpoint.endswith("git/ref/heads/main"):
             emit("mainsha\\n")
         if "rules/branches/main" in endpoint:
+            if scenario.get("rules_fail"):
+                sys.stderr.write("HTTP 403\\n")
+                sys.exit(1)
             emit(json.dumps(scenario["required"]))
         if "/contents/" in endpoint and method == "PUT":
-            emit("{}")
+            emit("commitsha\\n")
         if "/contents/" in endpoint and endpoint.endswith("ref=main"):
             emit(b64(scenario["landed" if merged else "chart"]))
         if "/contents/" in endpoint:
@@ -80,6 +87,8 @@ FAKE_GH = textwrap.dedent(
         if sub == "list":
             emit("https://example.test/acme/deployments/pull/7\\n")
         if sub == "create":
+            if scenario.get("create_fails"):
+                sys.exit(1)
             emit("https://example.test/acme/deployments/pull/7\\n")
         if sub == "checks":
             if "--json" not in args:
@@ -87,6 +96,9 @@ FAKE_GH = textwrap.dedent(
             polls = scenario["checks"]
             n = bump("checks_polls")
             emit(json.dumps(polls[min(n, len(polls)) - 1]))
+        if sub == "view" and "headRefOid" in joined:
+            n = bump("head_polls")
+            emit("oldsha\\n" if n <= scenario.get("stale_heads", 0) else "commitsha\\n")
         if sub == "view":
             emit("MERGED\\n" if merged else "OPEN\\n")
         if sub == "merge":
@@ -102,11 +114,29 @@ FAKE_GH = textwrap.dedent(
 
 FAKE_CURL = textwrap.dedent(
     f'''\
-    #!/bin/sh
-    case "$*" in
-      *access_tokens*) printf '{{"token":"{FAKE_TOKEN}"}}' ;;
-      *installation*) printf '{{"id":42}}' ;;
-    esac
+    #!/usr/bin/env python3
+    import os, sys
+
+    args = sys.argv[1:]
+    if any("Bearer" in a or "eyJ" in a for a in args):
+        sys.stderr.write("fake curl: JWT in argv\\n")
+        sys.exit(99)
+    if "BUMP_APP_PRIVATE_KEY" in os.environ:
+        sys.exit(98)
+    stdin = sys.stdin.read() if "@-" in args else ""
+    if not stdin.startswith("Authorization: Bearer eyJ"):
+        sys.stderr.write("fake curl: no JWT header on stdin\\n")
+        sys.exit(99)
+    url = args[-1]
+    mode = os.environ.get("FAKE_CURL_MODE", "ok")
+    if mode == "bad_key":
+        sys.stdout.write('{{"message":"A JSON web token could not be decoded"}}\\n401')
+    elif "access_tokens" in url:
+        sys.stdout.write('{{"token":"{FAKE_TOKEN}"}}\\n201')
+    elif "installation" in url:
+        sys.stdout.write('{{"id":42}}\\n200')
+    else:
+        sys.stdout.write("\\n404")
     '''
 )
 
@@ -223,11 +253,11 @@ class BumpAppVersionTest(unittest.TestCase):
         failing = [[{"name": "scan", "bucket": "pass"}, {"name": "lint", "bucket": "cancel"}]]
         result = self.run_script({"checks": failing})
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("1 of 2 required checks did not pass", result.stderr)
+        self.assertIn("check(s) failed on chore/web-appversion-1.1.0: lint", result.stderr)
         self.assertEqual(self.count("pr merge"), 0)
 
     def test_unreadable_required_checks_refuse_to_merge(self):
-        result = self.run_script({"required": []})
+        result = self.run_script({"rules_fail": True})
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("could not read the required status checks", result.stderr)
         self.assertEqual(self.count("pr merge"), 0)
@@ -257,8 +287,106 @@ class BumpAppVersionTest(unittest.TestCase):
     def test_refuses_empty_version(self):
         result = self.run_script({}, args=(CHART, "  ", "web"))
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("empty appVersion", result.stderr)
+        self.assertIn("invalid version", result.stderr)
         self.assertEqual(self.calls(), [])
+
+
+    def test_pending_checks_pass_on_a_later_poll(self):
+        pending = [{"name": "scan", "bucket": "pass"}, {"name": "lint", "bucket": "pending"}]
+        result = self.run_script({"checks": [pending, PASS]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("all 2 required checks passed", result.stdout)
+        self.assertEqual(self.count("pr checks"), 2)
+
+    def test_already_open_pull_request_is_reused(self):
+        result = self.run_script({"pr_open": True})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("pull request already open", result.stdout)
+        self.assertEqual(self.count("pr create"), 0)
+        self.assertEqual(self.count("pr merge"), 1)
+
+    def test_existing_branch_is_reset_with_patch(self):
+        result = self.run_script({"branch_exists": True})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        self.assertTrue(any("-X PATCH" in c and "git/refs/heads/chore/web-appversion-1.1.0" in c and "sha=mainsha" in c for c in calls))
+        self.assertFalse(any("-X POST" in c and "git/refs" in c for c in calls))
+
+    def test_non_required_failing_check_refuses_to_merge(self):
+        checks = [[{"name": "scan", "bucket": "pass"}, {"name": "lint", "bucket": "pass"},
+                   {"name": "optional", "bucket": "fail"}]]
+        result = self.run_script({"checks": checks})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("failed on chore/web-appversion-1.1.0: optional", result.stderr)
+        self.assertEqual(self.count("pr merge"), 0)
+
+    def test_waits_for_pull_request_head_before_reading_checks(self):
+        result = self.run_script({"stale_heads": 2})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.calls()
+        first_checks = next(i for i, c in enumerate(calls) if c.startswith("pr checks"))
+        heads = [i for i, c in enumerate(calls) if "headRefOid" in c]
+        self.assertEqual(len(heads), 3)
+        self.assertLess(max(heads), first_checks)
+
+    def test_merge_is_pinned_to_the_bump_commit(self):
+        result = self.run_script({})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        merge = next(c for c in self.calls() if c.startswith("pr merge"))
+        self.assertIn("--match-head-commit commitsha", merge)
+
+    def test_head_that_never_arrives_does_not_merge(self):
+        result = self.run_script({"stale_heads": 99}, env={"BUMP_CHECKS_TIMEOUT": "2"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("never reached the bump commit", result.stderr)
+        self.assertEqual(self.count("pr merge"), 0)
+
+    def test_injection_attempts_are_rejected_before_any_call(self):
+        cases = {
+            "version": [(CHART, "1.0/;touch x", "web"), (CHART, "1.0\nappVersion: x", "web"), (CHART, "-rf", "web")],
+            "project name": [(CHART, "1.1.0", "Web"), (CHART, "1.1.0", "web;id"), (CHART, "1.1.0", "../web")],
+            "chart path": [("../Chart.yaml", "1.1.0", "web"), ("/etc/Chart.yaml", "1.1.0", "web"),
+                           ("a/Chart.yaml?ref=x", "1.1.0", "web"), ("a/Chart.yaml#x", "1.1.0", "web"),
+                           ("charts/values.yaml", "1.1.0", "web")],
+        }
+        for label, argsets in cases.items():
+            for args in argsets:
+                with self.subTest(args=args):
+                    result = self.run_script({}, args=args)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"invalid {label}", result.stderr)
+                    self.assertEqual(self.calls(), [])
+        for repo in ("acme", "acme/dep loyments", "acme/../x", "-/x y", "acme/d?x"):
+            with self.subTest(repo=repo):
+                result = self.run_script({}, env={"BUMP_DEPLOYMENTS_REPO": repo})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.calls(), [])
+
+    def test_mint_failure_reports_status_and_message(self):
+        result = self.run_script({}, env={"FAKE_CURL_MODE": "bad_key"})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("HTTP 401: A JSON web token could not be decoded", result.stderr)
+        self.assertIn("Recover: fix the cause above and rerun the bump-app-version step", result.stderr)
+        self.assertNotIn(str(SCRIPT), result.stderr)
+        self.assertEqual(self.calls(), [])
+
+    def test_pull_request_create_failure_prints_recovery(self):
+        result = self.run_script({"create_fails": True})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("could not open a pull request for chore/web-appversion-1.1.0", result.stderr)
+        self.assertIn("Recover:", result.stderr)
+        self.assertEqual(self.count("pr merge"), 0)
+
+    def test_jwt_is_masked(self):
+        result = self.run_script({})
+        masks = [line for line in (result.stdout + result.stderr).splitlines() if line.startswith("::add-mask::eyJ")]
+        self.assertEqual(len(masks), 1)
+
+    def test_verify_only_mints_reads_the_repo_and_stops(self):
+        result = self.run_script({}, env={"BUMP_VERIFY_ONLY": "1"}, args=("", "", ""))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("verify-only", result.stdout)
+        self.assertEqual(self.calls(), ["api repos/acme/deployments"])
 
 
 if __name__ == "__main__":

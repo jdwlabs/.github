@@ -27,8 +27,12 @@
 #   BUMP_CHECKS_TIMEOUT    Seconds to wait for the required checks. Default: 900.
 #   BUMP_VERIFY_TIMEOUT    Seconds to wait for the bump to land on main.
 #                          Default: 600. 0 skips the check.
-#   BUMP_POLL_INTERVAL     Seconds between polls.             Default: 15
-#   BUMP_MERGE_RETRY_DELAY Seconds between merge attempts.    Default: 15
+#   BUMP_VERIFY_ONLY       1 to mint the token, read the deployments repo with
+#                          it and stop: a preflight a caller can run before it
+#                          tags or pushes images. Chart, version and project
+#                          arguments are then optional.
+#   BUMP_POLL_INTERVAL     Seconds between polls (at least 1).     Default: 15
+#   BUMP_MERGE_RETRY_DELAY Seconds between merge attempts (at least 1). Default: 15
 #
 # Requires gh, jq, curl, openssl and GNU base64. Every mutation goes through
 # the API rather than a clone: the commit is then created server-side, signed
@@ -36,10 +40,26 @@
 
 set -euo pipefail
 
+# Take the credentials out of the environment before any child process starts,
+# so gh, curl and openssl never inherit them.
+app_private_key="${BUMP_APP_PRIVATE_KEY:-}"
+static_token="${BUMP_TOKEN:-}"
+unset BUMP_APP_PRIVATE_KEY BUMP_TOKEN
+
 deployments_repo="${BUMP_DEPLOYMENTS_REPO:-}"
 deployments_host="${BUMP_DEPLOYMENTS_HOST:-github.com}"
-poll_interval="${BUMP_POLL_INTERVAL:-15}"
-merge_retry_delay="${BUMP_MERGE_RETRY_DELAY:-15}"
+
+# A zero or garbled interval would turn every wait loop into a busy spin that
+# never reaches its timeout.
+clamp_interval() {
+  if [[ "${1}" =~ ^[0-9]+$ ]] && [ "${1}" -ge 1 ]; then
+    printf '%s' "${1}"
+  else
+    printf '1'
+  fi
+}
+poll_interval=$(clamp_interval "${BUMP_POLL_INTERVAL:-15}")
+merge_retry_delay=$(clamp_interval "${BUMP_MERGE_RETRY_DELAY:-15}")
 
 # Set once the pull request exists so every failure after that can point at it.
 pr_url=""
@@ -57,29 +77,61 @@ require_tools() {
 
 base64url() { openssl base64 -A | tr '+/' '-_' | tr -d '='; }
 
+# One GitHub API call authenticated as the App. The JWT travels on stdin, never
+# in argv where any process on the runner could read it. Sets app_status and
+# app_body.
+app_request() {
+  local method="${1}" url="${2}" data="${3:-}"
+  local -a args=(-sS -w '\n%{http_code}' -X "${method}" -H @- -H "Accept: application/vnd.github+json")
+  local out
+
+  [ -z "${data}" ] || args+=(-d "${data}")
+  out=$(printf 'Authorization: Bearer %s\n' "${jwt}" | curl "${args[@]}" "${url}" 2>/dev/null) || out=$'\n000'
+  app_status="${out##*$'\n'}"
+  app_body="${out%$'\n'*}"
+}
+
+# The status and message GitHub returned, so a bad key, a missing installation
+# and a missing permission read differently.
+report_app_error() {
+  local what="${1}" msg
+  msg=$(printf '%s' "${app_body}" | jq -r '.message // empty' 2>/dev/null | tr -d '\r\n') || true
+  if [ "${app_status}" = "000" ]; then
+    echo "Error: ${what}: no response from the GitHub API." >&2
+  else
+    echo "Error: ${what}: HTTP ${app_status}: ${msg:-no message in the response}" >&2
+  fi
+}
+
 # Mint a short-lived installation token scoped to the deployments repo. Done at
 # the moment of use: release builds run long, and a token minted at job start
 # can expire before the bump.
 mint_installation_token() {
-  local app_id="${1}" private_key="${2}" repo="${3}"
+  local app_id="${1}" key="${2}" repo="${3}"
   local api_url="${GITHUB_API_URL:-https://api.${deployments_host}}"
-  local now jwt inst_id token
+  local now jwt inst_id request app_status app_body
 
   now=$(date +%s)
   # iat is backdated to tolerate clock skew; exp stays under GitHub's 10 minute cap.
   jwt="$(printf '%s' '{"alg":"RS256","typ":"JWT"}' | base64url).$(printf '{"iat":%s,"exp":%s,"iss":"%s"}' "$((now - 60))" "$((now + 540))" "${app_id}" | base64url)"
-  jwt="${jwt}.$(printf '%s' "${jwt}" | openssl dgst -sha256 -sign <(printf '%s' "${private_key}") -binary | base64url)"
+  jwt="${jwt}.$(printf '%s' "${jwt}" | openssl dgst -sha256 -sign <(printf '%s' "${key}") -binary | base64url)"
+  echo "::add-mask::${jwt}" >&2
 
-  inst_id=$(curl -sf -H "Authorization: Bearer ${jwt}" -H "Accept: application/vnd.github+json" \
-    "${api_url}/repos/${repo}/installation" | jq -r '.id // empty') || true
+  app_request GET "${api_url}/repos/${repo}/installation"
+  if [ "${app_status:0:1}" != "2" ]; then
+    report_app_error "could not read the App installation on ${repo}"
+    return 1
+  fi
+  inst_id=$(printf '%s' "${app_body}" | jq -r '.id // empty')
   [ -n "${inst_id}" ] || { echo "Error: no App installation found for ${repo} (is the App installed on it?)." >&2; return 1; }
 
-  token=$(curl -sf -X POST -H "Authorization: Bearer ${jwt}" -H "Accept: application/vnd.github+json" \
-    "${api_url}/app/installations/${inst_id}/access_tokens" \
-    -d "{\"repositories\":[\"${repo#*/}\"],\"permissions\":{\"contents\":\"write\",\"pull_requests\":\"write\"}}" \
-    | jq -r '.token // empty') || true
-  [ -n "${token}" ] || { echo "Error: failed to mint an installation token for ${repo}." >&2; return 1; }
-  printf '%s' "${token}"
+  request=$(jq -n --arg repo "${repo#*/}" '{repositories: [$repo], permissions: {contents: "write", pull_requests: "write"}}')
+  app_request POST "${api_url}/app/installations/${inst_id}/access_tokens" "${request}"
+  if [ "${app_status:0:1}" != "2" ]; then
+    report_app_error "could not mint an installation token for ${repo}"
+    return 1
+  fi
+  printf '%s' "${app_body}" | jq -r '.token // empty'
 }
 
 # Report a failure with the way out: the bump is not deployed until its pull
@@ -88,8 +140,29 @@ fail_with_recovery() {
   echo "Error: ${1}" >&2
   if [ -n "${pr_url}" ]; then
     echo "       Pull request: ${pr_url}" >&2
+    echo "       Recover: merge ${pr_url} by hand, or rerun the bump-app-version step (${run_args})." >&2
+  else
+    echo "       Recover: fix the cause above and rerun the bump-app-version step (${run_args})." >&2
   fi
-  echo "       Recover: merge ${pr_url:-the open pull request on ${deployments_repo}} by hand, or rerun: bash ${0} ${run_args}" >&2
+  return 1
+}
+
+# Wait until the pull request's head is the commit the contents API just
+# returned. Reading checks any earlier would judge the previous head of a
+# reused branch and could merge a bump nobody has checked.
+wait_for_head() {
+  local branch="${1}" commit_sha="${2}"
+  local timeout waited head
+
+  timeout="${BUMP_CHECKS_TIMEOUT:-900}"
+  waited=0
+  while [ "${waited}" -lt "${timeout}" ]; do
+    head=$(gh pr view "${branch}" -R "${deployments_repo}" --json headRefOid --jq .headRefOid 2>/dev/null) || true
+    [ "${head}" != "${commit_sha}" ] || return 0
+    sleep "${poll_interval}"
+    waited=$((waited + poll_interval))
+  done
+  fail_with_recovery "the pull request head on ${branch} never reached the bump commit within ${timeout}s."
   return 1
 }
 
@@ -107,7 +180,7 @@ fail_with_recovery() {
 # whatever the checks say.
 wait_for_checks() {
   local branch="${1}" project_name="${2}"
-  local timeout waited required checks states total passed pending failed
+  local timeout waited required checks states total passed pending any_failed
 
   required=$(gh api "repos/${deployments_repo}/rules/branches/main" \
     --jq '[.[] | select(.type == "required_status_checks") | .parameters.required_status_checks[].context] | unique' 2>/dev/null) || true
@@ -119,32 +192,32 @@ wait_for_checks() {
 
   timeout="${BUMP_CHECKS_TIMEOUT:-900}"
   waited=0
-  passed=0; pending="${total}"; failed=0
+  passed=0; pending="${total}"
 
   while [ "${waited}" -lt "${timeout}" ]; do
     # A transient gh failure must read as "not ready yet": the timeout bounds it.
     checks=$(gh pr checks "${branch}" -R "${deployments_repo}" --json name,bucket 2>/dev/null) || true
     checks=${checks:-[]}
+    # Any reported check that failed blocks the merge, required or not: a
+    # failure the ruleset does not name still says the change is not good.
     # "cancel" counts as a failure: nobody knows whether the change is good.
+    any_failed=$(printf '%s' "${checks}" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")' 2>/dev/null) || true
+    if [ -n "${any_failed}" ]; then
+      fail_with_recovery "check(s) failed on ${branch}: ${any_failed}; refusing to merge the bump."
+      return 1
+    fi
     # "skipping" counts as a pass: several jobs skip on every pull request by
     # design. A context with no check yet is "missing".
     states=$(jq -c -n --argjson req "${required}" --argjson checks "${checks}" '
       [ $req[] as $r
         | ($checks | map(select(.name == $r))) as $m
         | if ($m | length) == 0 then "missing"
-          elif any($m[]; .bucket == "fail" or .bucket == "cancel") then "fail"
           elif any($m[]; .bucket == "pending") then "pending"
           else "pass" end ]' 2>/dev/null) || true
     if [ -n "${states}" ]; then
       passed=$(printf '%s' "${states}" | jq '[.[] | select(. == "pass")] | length')
-      failed=$(printf '%s' "${states}" | jq '[.[] | select(. == "fail")] | length')
-      pending=$((total - passed - failed))
+      pending=$((total - passed))
 
-      if [ "${failed}" -gt 0 ]; then
-        gh pr checks "${branch}" -R "${deployments_repo}" >&2 || true
-        fail_with_recovery "${failed} of ${total} required checks did not pass on ${branch}; refusing to merge the bump."
-        return 1
-      fi
       if [ "${passed}" -eq "${total}" ]; then
         echo "[${project_name}]: all ${total} required checks passed on ${branch} after ${waited}s."
         return 0
@@ -168,9 +241,10 @@ wait_for_checks() {
 # race against another project's bump landing first; they are generous because
 # several projects can release in one run and each bump rebases onto the last.
 merge_pr() {
-  local branch="${1}" project_name="${2}"
+  local branch="${1}" project_name="${2}" commit_sha="${3}"
   local attempt attempts state
 
+  wait_for_head "${branch}" "${commit_sha}"
   wait_for_checks "${branch}" "${project_name}"
 
   attempts=8
@@ -183,7 +257,7 @@ merge_pr() {
       echo "[${project_name}]: ${branch} is merged."
       return 0
     fi
-    if gh pr merge -R "${deployments_repo}" "${branch}" --rebase --delete-branch; then
+    if gh pr merge -R "${deployments_repo}" "${branch}" --rebase --delete-branch --match-head-commit "${commit_sha}"; then
       echo "[${project_name}]: merged ${branch}."
       return 0
     fi
@@ -250,7 +324,7 @@ reset_branch_to_main() {
 
 update_file() {
   local file_path="${1}" new_version="${2}" project_name="${3}"
-  local main_sha branch payload current file_sha before after changed removed open_prs
+  local main_sha branch payload current file_sha before after removed added delta open_prs commit_sha
 
   main_sha=$(gh api "repos/${deployments_repo}/git/ref/heads/main" --jq .object.sha)
   # The deployments ruleset only accepts branches with a conventional prefix.
@@ -277,14 +351,20 @@ update_file() {
     return 0
   fi
 
-  sed "s/^appVersion: .*/appVersion: \"${new_version}\"/" "${before}" > "${after}"
+  # The version reaches awk through the environment, never through the program
+  # text, so no value can change what the edit does.
+  NEW_VERSION="${new_version}" awk '/^appVersion:/ { print "appVersion: \"" ENVIRON["NEW_VERSION"] "\""; next } { print }' "${before}" > "${after}"
 
-  # Guard the blast radius of the sed: anything other than one appVersion line
-  # means the chart's shape changed and this script should not be writing to it.
-  removed=$(diff "${before}" "${after}" | grep '^<' || true)
-  changed=$(printf '%s\n' "${removed}" | grep -c '^<' || true)
-  if [ "${changed}" -ne 1 ] || ! printf '%s\n' "${removed}" | grep -q '^< appVersion:'; then
-    echo "Error: expected exactly one changed line (appVersion) in ${file_path}, got ${changed}." >&2
+  # Guard the blast radius of the edit: anything other than exactly one
+  # appVersion line replaced by one appVersion line means the chart's shape
+  # changed and this script should not be writing to it.
+  delta=$(diff "${before}" "${after}" || true)
+  removed=$(printf '%s\n' "${delta}" | grep -c '^<' || true)
+  added=$(printf '%s\n' "${delta}" | grep -c '^>' || true)
+  if [ "${removed}" -ne 1 ] || [ "${added}" -ne 1 ] \
+    || ! printf '%s\n' "${delta}" | grep -q '^< appVersion:' \
+    || ! printf '%s\n' "${delta}" | grep -q '^> appVersion:'; then
+    echo "Error: expected exactly one appVersion line replaced in ${file_path}, got ${removed} removed and ${added} added." >&2
     exit 1
   fi
 
@@ -297,11 +377,12 @@ update_file() {
   reset_branch_to_main "${branch}" "${main_sha}"
 
   # Commit through the contents API so GitHub creates and signs the commit.
-  gh api -X PUT "repos/${deployments_repo}/contents/${file_path}" \
+  commit_sha=$(gh api -X PUT "repos/${deployments_repo}/contents/${file_path}" \
     -f message="chore(${project_name}): update app version to version ${new_version}" \
     -f branch="${branch}" \
     -f sha="${file_sha}" \
-    -f content="$(base64 -w0 "${after}")" >/dev/null
+    -f content="$(base64 < "${after}" | tr -d '\n')" \
+    --jq .commit.sha)
 
   open_prs=$(gh pr list -R "${deployments_repo}" --head "${branch}" --state open --json number --jq length)
   if [ "${open_prs}" -gt 0 ]; then
@@ -322,7 +403,7 @@ This pull request changes **only** the \`appVersion\` line in \`${file_path}\`."
   pr_url=$(gh pr list -R "${deployments_repo}" --head "${branch}" --state open --json url --jq '.[0].url // empty') || true
   echo "[${project_name}]: pull request ${pr_url:-for ${branch}}"
 
-  merge_pr "${branch}" "${project_name}"
+  merge_pr "${branch}" "${project_name}" "${commit_sha}"
 
   echo "[${project_name}]: appVersion in ${file_path} set to ${new_version} via pull request on ${branch}."
   verify_landed "${file_path}" "${new_version}" "${project_name}"
@@ -330,37 +411,61 @@ This pull request changes **only** the \`appVersion\` line in \`${file_path}\`."
 
 require_tools
 
-if [ "${#}" -lt 3 ]; then
-  echo "Usage: ${0} <file_path> <version_number> <project_name>"
-  exit 1
+verify_only="${BUMP_VERIFY_ONLY:-0}"
+file_arg="${1:-}"
+version_arg="${2:-}"
+project_arg="${3:-}"
+
+# Everything below is validated before the first API call. These values end up
+# in URLs, branch names, commit messages and a file edit, so each is held to a
+# narrow alphabet rather than escaped.
+invalid() { echo "Error: invalid ${1}: ${2}" >&2; exit 1; }
+
+[[ "${deployments_repo}" =~ ^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$ ]] \
+  || invalid "BUMP_DEPLOYMENTS_REPO" "expected owner/name"
+for timeout_var in BUMP_CHECKS_TIMEOUT BUMP_VERIFY_TIMEOUT; do
+  [[ "${!timeout_var:-0}" =~ ^[0-9]+$ ]] || invalid "${timeout_var}" "expected whole seconds"
+done
+
+if [ "${verify_only}" != "1" ]; then
+  if [ "${#}" -lt 3 ]; then
+    echo "Usage: ${0} <file_path> <version_number> <project_name>"
+    exit 1
+  fi
+  [[ "${version_arg}" =~ ^[0-9A-Za-z][0-9A-Za-z.+_-]*$ ]] \
+    || invalid "version" "expected letters, digits, '.', '+', '_' or '-', starting with a letter or digit"
+  [[ "${project_arg}" =~ ^[a-z0-9][a-z0-9._-]*$ ]] \
+    || invalid "project name" "expected lowercase letters, digits, '.', '_' or '-'"
+  if [[ "${file_arg}" == *..* || "${file_arg}" == /* ]] \
+    || ! [[ "${file_arg}" =~ ^[A-Za-z0-9._/-]+$ ]] \
+    || ! [[ "${file_arg}" =~ (^|/)Chart\.yaml$ ]]; then
+    invalid "chart path" "expected a relative path ending in Chart.yaml, without '..'"
+  fi
 fi
 
-if [ -z "${deployments_repo}" ]; then
-  echo "Error: BUMP_DEPLOYMENTS_REPO (owner/name) is required." >&2
-  exit 1
-fi
+run_args="chart-path=${file_arg} version=${version_arg} project-name=${project_arg}"
 
-# The version arrives through command substitution, and a substitution that fails
-# still leaves a well-formed call with an empty argument. Without this the chart
-# gets an empty appVersion and the pull request looks like any other bump.
-if [ -z "${2//[[:space:]]/}" ]; then
-  echo "Error: refusing to set an empty appVersion in ${1}." >&2
-  exit 1
-fi
-
-run_args="${1} ${2} ${3}"
-
-if [ -n "${BUMP_TOKEN:-}" ]; then
-  deployments_token="${BUMP_TOKEN}"
-elif [ -n "${BUMP_APP_ID:-}" ] && [ -n "${BUMP_APP_PRIVATE_KEY:-}" ]; then
-  deployments_token=$(mint_installation_token "${BUMP_APP_ID}" "${BUMP_APP_PRIVATE_KEY}" "${deployments_repo}")
+if [ -n "${static_token}" ]; then
+  deployments_token="${static_token}"
+elif [ -n "${BUMP_APP_ID:-}" ] && [ -n "${app_private_key}" ]; then
+  deployments_token=$(mint_installation_token "${BUMP_APP_ID}" "${app_private_key}" "${deployments_repo}") \
+    || { fail_with_recovery "could not obtain a deployments token."; exit 1; }
+  [ -n "${deployments_token}" ] || { fail_with_recovery "the token response carried no token."; exit 1; }
 else
   echo "Error: set BUMP_APP_ID + BUMP_APP_PRIVATE_KEY (a GitHub App; never GITHUB_TOKEN) or BUMP_TOKEN." >&2
   exit 1
 fi
+unset app_private_key static_token
 
 echo "::add-mask::${deployments_token}"
 export GH_TOKEN="${deployments_token}"
 export GH_HOST="${deployments_host}"
 
-update_file "${1}" "${2}" "${3}"
+if [ "${verify_only}" = "1" ]; then
+  gh api "repos/${deployments_repo}" >/dev/null \
+    || { fail_with_recovery "the minted token cannot read ${deployments_repo}."; exit 1; }
+  echo "verify-only: minted a token and read ${deployments_repo}; nothing changed."
+  exit 0
+fi
+
+update_file "${file_arg}" "${version_arg}" "${project_arg}"
