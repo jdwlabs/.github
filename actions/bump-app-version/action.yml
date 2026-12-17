@@ -1,0 +1,59 @@
+name: Bump app version
+description: >-
+  Open, check-gate and rebase-merge a pull request that sets a Helm chart's
+  appVersion in a deployments repo, then confirm the bump reached main. The
+  commit is created through the contents API, so GitHub signs it.
+
+inputs:
+  chart-path:
+    description: Path of the Chart.yaml inside the deployments repo
+    required: true
+  version:
+    description: New appVersion
+    required: true
+  project-name:
+    description: Project name, used in the branch name and commit message
+    required: true
+  deployments-repo:
+    description: Deployments repository as owner/name
+    required: true
+  app-id:
+    description: GitHub App ID; the App must be installed on the deployments repo
+    required: true
+  app-private-key:
+    description: GitHub App private key (PEM)
+    required: true
+  checks-timeout:
+    description: Seconds to wait for the required checks
+    required: false
+    default: "900"
+  verify-timeout:
+    description: Seconds to wait for the bump to land on main; 0 skips the check
+    required: false
+    default: "600"
+  dry-run:
+    description: Show the change and stop before creating any branch, commit or pull request
+    required: false
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Bump appVersion
+      shell: bash
+      # The token is minted inside the script, at the moment of use: release
+      # builds run long and a token minted at job start can expire first.
+      # Every input reaches the script through env, never through expression
+      # interpolation into the command, so none can inject shell.
+      env:
+        BUMP_DEPLOYMENTS_REPO: ${{ inputs.deployments-repo }}
+        BUMP_APP_ID: ${{ inputs.app-id }}
+        BUMP_APP_PRIVATE_KEY: ${{ inputs.app-private-key }}
+        BUMP_CHECKS_TIMEOUT: ${{ inputs.checks-timeout }}
+        BUMP_VERIFY_TIMEOUT: ${{ inputs.verify-timeout }}
+        BUMP_DRY_RUN: ${{ inputs.dry-run == 'true' && '1' || '0' }}
+        CHART_PATH: ${{ inputs.chart-path }}
+        VERSION: ${{ inputs.version }}
+        PROJECT_NAME: ${{ inputs.project-name }}
+        ACTION_PATH: ${{ github.action_path }}
+      run: bash "${ACTION_PATH}/../../tools/bump-app-version.sh" "${CHART_PATH}" "${VERSION}" "${PROJECT_NAME}"

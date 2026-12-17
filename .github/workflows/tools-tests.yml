@@ -2,8 +2,10 @@ name: Tools Tests
 
 # tools/ holds scripts other repos vendor byte-for-byte (check-image-pins.py)
 # or run on a schedule with no pull_request signal of their own
-# (check-ruleset-conformance.py). This is the only gate a change to either
-# gets before it propagates, so it runs on every PR here.
+# (check-ruleset-conformance.py), and bump-app-version.sh is what every
+# caller of actions/bump-app-version runs at release time. This is the only
+# gate a change to any of them gets before it propagates, so it runs on every
+# PR here.
 
 on:
   pull_request:
@@ -26,5 +28,7 @@ jobs:
         # Same pin as the delivery repos that vendor the checker, so a
         # PyYAML behaviour change cannot pass here and fail there.
         run: pip install PyYAML==6.0.3
+      - name: Lint the shell tools
+        run: shellcheck tools/*.sh
       - name: Unit-test the shared tools
         run: python3 -m unittest discover -s tools/tests -t tools/tests -v
