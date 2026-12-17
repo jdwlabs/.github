@@ -6,14 +6,17 @@ description: >-
 
 inputs:
   chart-path:
-    description: Path of the Chart.yaml inside the deployments repo
-    required: true
+    description: Path of the Chart.yaml inside the deployments repo (required unless verify-only)
+    required: false
+    default: ""
   version:
-    description: New appVersion
-    required: true
+    description: New appVersion (required unless verify-only)
+    required: false
+    default: ""
   project-name:
-    description: Project name, used in the branch name and commit message
-    required: true
+    description: Project name, used in the branch name and commit message (required unless verify-only)
+    required: false
+    default: ""
   deployments-repo:
     description: Deployments repository as owner/name
     required: true
@@ -36,6 +39,13 @@ inputs:
     required: false
     default: "false"
 
+  verify-only:
+    description: >-
+      Mint a token, read the deployments repo with it and stop, so a caller can
+      check its credentials before it tags or pushes images
+    required: false
+    default: "false"
+
 runs:
   using: composite
   steps:
@@ -52,8 +62,8 @@ runs:
         BUMP_CHECKS_TIMEOUT: ${{ inputs.checks-timeout }}
         BUMP_VERIFY_TIMEOUT: ${{ inputs.verify-timeout }}
         BUMP_DRY_RUN: ${{ inputs.dry-run == 'true' && '1' || '0' }}
+        BUMP_VERIFY_ONLY: ${{ inputs.verify-only == 'true' && '1' || '0' }}
         CHART_PATH: ${{ inputs.chart-path }}
         VERSION: ${{ inputs.version }}
         PROJECT_NAME: ${{ inputs.project-name }}
-        ACTION_PATH: ${{ github.action_path }}
-      run: bash "${ACTION_PATH}/../../tools/bump-app-version.sh" "${CHART_PATH}" "${VERSION}" "${PROJECT_NAME}"
+      run: bash "${GITHUB_ACTION_PATH}/../../tools/bump-app-version.sh" "${CHART_PATH}" "${VERSION}" "${PROJECT_NAME}"
