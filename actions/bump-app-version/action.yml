@@ -38,6 +38,10 @@ inputs:
     description: Show the change and stop before creating any branch, commit or pull request
     required: false
     default: "false"
+  allow-downgrade:
+    description: Allow setting appVersion to an older semantic version for an intentional rollback
+    required: false
+    default: "false"
 
   verify-only:
     description: >-
@@ -62,6 +66,7 @@ runs:
         BUMP_CHECKS_TIMEOUT: ${{ inputs.checks-timeout }}
         BUMP_VERIFY_TIMEOUT: ${{ inputs.verify-timeout }}
         BUMP_DRY_RUN: ${{ inputs.dry-run == 'true' && '1' || '0' }}
+        BUMP_ALLOW_DOWNGRADE: ${{ inputs.allow-downgrade == 'true' && '1' || '0' }}
         BUMP_VERIFY_ONLY: ${{ inputs.verify-only == 'true' && '1' || '0' }}
         CHART_PATH: ${{ inputs.chart-path }}
         VERSION: ${{ inputs.version }}

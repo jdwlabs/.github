@@ -24,6 +24,7 @@
 #   BUMP_DEPLOYMENTS_HOST  Git host.                  Default: github.com
 #   BUMP_DRY_RUN           1 to read the chart, show the change and stop before
 #                          creating any branch, commit or pull request.
+#   BUMP_ALLOW_DOWNGRADE   1 to explicitly allow a rollback to an older version.
 #   BUMP_CHECKS_TIMEOUT    Seconds to wait for the required checks. Default: 900.
 #   BUMP_VERIFY_TIMEOUT    Seconds to wait for the bump to land on main.
 #                          Default: 600. 0 skips the check.
@@ -67,7 +68,7 @@ run_args=""
 
 require_tools() {
   local tool
-  for tool in gh jq base64 curl openssl; do
+  for tool in gh jq base64 curl openssl python3; do
     command -v "${tool}" >/dev/null 2>&1 || {
       echo "Error: ${tool} is required but was not found on PATH." >&2
       exit 1
@@ -145,6 +146,61 @@ fail_with_recovery() {
     echo "       Recover: fix the cause above and rerun the bump-app-version step (${run_args})." >&2
   fi
   return 1
+}
+
+# Compare strict SemVer values without shell integer overflow. Build metadata
+# does not affect precedence; numeric prerelease identifiers sort numerically.
+compare_versions() {
+  python3 - "${1}" "${2}" <<'PY'
+import re
+import sys
+
+pattern = re.compile(r"^v?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$")
+
+def parse(value):
+    match = pattern.fullmatch(value)
+    if not match:
+        raise ValueError(value)
+    major, minor, patch, prerelease = match.groups()
+    ids = None if prerelease is None else prerelease.split(".")
+    if ids and any(part.isdigit() and len(part) > 1 and part[0] == "0" for part in ids):
+        raise ValueError(value)
+    return (int(major), int(minor), int(patch)), ids
+
+def compare(left, right):
+    if left[0] != right[0]:
+        return (left[0] > right[0]) - (left[0] < right[0])
+    a, b = left[1], right[1]
+    if a is None or b is None:
+        return 0 if a is b else (1 if a is None else -1)
+    for x, y in zip(a, b):
+        if x == y:
+            continue
+        xn, yn = x.isdigit(), y.isdigit()
+        if xn and yn:
+            return (int(x) > int(y)) - (int(x) < int(y))
+        if xn != yn:
+            return -1 if xn else 1
+        return (x > y) - (x < y)
+    return (len(a) > len(b)) - (len(a) < len(b))
+
+try:
+    print(compare(parse(sys.argv[1]), parse(sys.argv[2])))
+except ValueError:
+    sys.exit(2)
+PY
+}
+
+chart_version() {
+  local value="${1}"
+  value="${value#"${value%%[![:space:]]*}"}"
+  value="${value%"${value##*[![:space:]]}"}"
+  if [ "${value:0:1}" = '"' ] && [ "${value: -1}" = '"' ]; then
+    value="${value:1:${#value}-2}"
+  elif [ "${value:0:1}" = "'" ] && [ "${value: -1}" = "'" ]; then
+    value="${value:1:${#value}-2}"
+  fi
+  printf '%s' "${value}"
 }
 
 # Wait until the pull request's head is the commit the contents API just
@@ -293,10 +349,12 @@ verify_landed() {
 
   waited=0
   while [ "${waited}" -lt "${timeout}" ]; do
-    landed=$(gh api "repos/${deployments_repo}/contents/${file_path}?ref=main" --jq .content 2>/dev/null \
+    landed_raw=$(gh api "repos/${deployments_repo}/contents/${file_path}?ref=main" --jq .content 2>/dev/null \
       | tr -d '\r' | base64 -d 2>/dev/null \
-      | sed -n 's/^appVersion:[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' | head -1) || true
-    if [ "${landed}" = "${new_version}" ]; then
+      | sed -n 's/^appVersion:[[:space:]]*//p' | head -1) || true
+    landed=$(chart_version "${landed_raw}")
+    comparison=$(compare_versions "${landed#v}" "${new_version#v}") || comparison=-1
+    if [ "${comparison}" -eq 0 ]; then
       echo "[${project_name}]: confirmed ${file_path} on main is ${new_version} after ${waited}s."
       return 0
     fi
@@ -325,6 +383,7 @@ reset_branch_to_main() {
 update_file() {
   local file_path="${1}" new_version="${2}" project_name="${3}"
   local main_sha branch payload current file_sha before after removed added delta open_prs commit_sha
+  local comparison open_branches candidate
 
   main_sha=$(gh api "repos/${deployments_repo}/git/ref/heads/main" --jq .object.sha)
   # The deployments ruleset only accepts branches with a conventional prefix.
@@ -345,8 +404,36 @@ update_file() {
     exit 1
   fi
 
-  current=$(sed -n 's/^appVersion:[[:space:]]*"\{0,1\}\([^"]*\)"\{0,1\}[[:space:]]*$/\1/p' "${before}" | head -1)
-  if [ "${current}" = "${new_version}" ]; then
+  current=$(chart_version "$(sed -n 's/^appVersion:[[:space:]]*//p' "${before}" | head -1)")
+  comparison=$(compare_versions "${new_version#v}" "${current#v}") || {
+    echo "Error: cannot compare requested version '${new_version}' with chart appVersion '${current}' in ${file_path}; both must be valid semantic versions." >&2
+    return 1
+  }
+  if [ "${comparison}" -lt 0 ] && [ "${BUMP_ALLOW_DOWNGRADE:-0}" != "1" ]; then
+    echo "Error: refusing to downgrade ${file_path} from '${current}' to '${new_version}'. Set BUMP_ALLOW_DOWNGRADE=1 to allow a rollback." >&2
+    return 1
+  fi
+
+  if [ "${BUMP_ALLOW_DOWNGRADE:-0}" != "1" ]; then
+    open_branches=$(gh pr list -R "${deployments_repo}" --state open --limit 1000 --json headRefName --jq '.[].headRefName') || {
+      echo "Error: could not inspect open pull requests in ${deployments_repo}; refusing to compare against an unknown pending version." >&2
+      return 1
+    }
+    while IFS= read -r candidate; do
+      [[ "${candidate}" == "chore/${project_name}-appversion-"* ]] || continue
+      candidate="${candidate#chore/"${project_name}"-appversion-}"
+      comparison=$(compare_versions "${new_version#v}" "${candidate#v}") || {
+        echo "Error: cannot compare requested version '${new_version}' with open bump version '${candidate}' on ${deployments_repo}; refusing to guess." >&2
+        return 1
+      }
+      if [ "${comparison}" -lt 0 ]; then
+        echo "Error: refusing version '${new_version}'; open bump pull request targets newer version '${candidate}'." >&2
+        return 1
+      fi
+    done <<< "${open_branches}"
+  fi
+
+  if [ "${comparison}" -eq 0 ]; then
     echo "[${project_name}]: ${file_path} already pins ${new_version}; nothing to do."
     return 0
   fi
