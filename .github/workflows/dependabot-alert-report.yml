@@ -210,11 +210,23 @@ jobs:
           echo "new=$new_count resolved=$resolved_count" >> "$GITHUB_STEP_SUMMARY"
           cat report.md >> "$GITHUB_STEP_SUMMARY"
 
+          # The state the next run diffs against keeps a skipped repo's last
+          # known alerts, so when its alerts come back on they are not all
+          # reported as new. They are added only here, after this run's totals
+          # and diff, so a repo nobody could read is never counted as current.
+          mkdir -p state/next
+          jq -s --argjson skipped "$skipped" '
+            ((.[0] // []) | map(select(.repo as $r | ($skipped | index($r)))))
+            + (.[1] // [])
+            | sort_by(.id)
+          ' previous/dependabot-alert-state.json state/dependabot-alert-state.json \
+            > state/next/dependabot-alert-state.json
+
       - name: Upload alert state for next run
         uses: actions/upload-artifact@v7.0.2
         with:
           name: dependabot-alert-state
-          path: state/dependabot-alert-state.json
+          path: state/next/dependabot-alert-state.json
           retention-days: 90
 
       - name: Publish to the pinned report issue
