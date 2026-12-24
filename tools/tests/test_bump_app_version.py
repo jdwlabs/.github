@@ -82,6 +82,8 @@ FAKE_GH = textwrap.dedent(
 
     if args[0] == "pr":
         sub = args[1]
+        if sub == "list" and "headRefName" in joined:
+            emit("".join(f"chore/web-appversion-{v}\\n" for v in scenario.get("open_pr_versions", [])))
         if sub == "list" and "number" in joined:
             emit("1\\n" if scenario.get("pr_open") else "0\\n")
         if sub == "list":
@@ -274,6 +276,94 @@ class BumpAppVersionTest(unittest.TestCase):
         result = self.run_script({"chart": CHART_NEW})
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("already pins 1.1.0; nothing to do", result.stdout)
+        self.assertEqual(self.mutations(), [])
+
+    def test_quoted_chart_with_same_version_is_noop(self):
+        result = self.run_script({"chart": CHART_NEW.replace('"', "'")})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("already pins 1.1.0; nothing to do", result.stdout)
+        self.assertEqual(self.mutations(), [])
+
+    def test_same_precedence_but_different_tag_is_still_bumped(self):
+        # The chart value is an image tag, so v1.1.0 and 1.1.0 are different images.
+        for old in ("v1.1.0", "1.1.0+build.5"):
+            with self.subTest(old=old):
+                (self.state / "merged").unlink(missing_ok=True)
+                (self.state / "calls.log").unlink(missing_ok=True)
+                result = self.run_script({"chart": CHART_NEW.replace("1.1.0", old)})
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(self.count("pr create"), 1)
+
+    def test_verification_waits_for_the_exact_tag(self):
+        result = self.run_script({"landed": CHART_NEW.replace("1.1.0", "v1.1.0")})
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is still 'v1.1.0', not 1.1.0", result.stdout + result.stderr)
+
+    def test_rerun_with_its_own_pr_open_finishes_the_bump(self):
+        result = self.run_script({"open_pr_versions": ["1.1.0"], "pr_open": True, "branch_exists": True})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("nothing to do", result.stdout)
+        self.assertEqual(self.count("pr merge"), 1)
+
+    def test_chart_already_current_is_noop_with_an_older_pr_open(self):
+        result = self.run_script({"chart": CHART_NEW, "open_pr_versions": ["1.0.5"]})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("nothing to do", result.stdout)
+        self.assertEqual(self.mutations(), [])
+
+    def test_older_version_fails_without_opening_a_pr(self):
+        result = self.run_script({"chart": CHART_NEW}, args=(CHART, "1.0.9", "web"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1.0.9", result.stderr)
+        self.assertIn("1.1.0", result.stderr)
+        self.assertEqual(self.mutations(), [])
+
+    def test_semver_numeric_order_and_chart_v_quotes(self):
+        chart = CHART_OLD.replace('"1.0.0"', "'v1.0.9'")
+        result = self.run_script({"chart": chart, "landed": CHART_OLD.replace("1.0.0", "1.0.10")},
+                                 args=(CHART, "1.0.10", "web"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.count("pr create"), 1)
+
+    def test_prerelease_is_older_than_release(self):
+        result = self.run_script({"chart": CHART_NEW}, args=(CHART, "1.1.0-rc.1", "web"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1.1.0-rc.1", result.stderr)
+        self.assertIn("1.1.0", result.stderr)
+        self.assertEqual(self.mutations(), [])
+
+    def test_newer_open_bump_pr_blocks_stale_release(self):
+        result = self.run_script({"open_pr_versions": ["1.2.0"]}, args=(CHART, "1.1.0", "web"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1.1.0", result.stderr)
+        self.assertIn("1.2.0", result.stderr)
+        self.assertEqual(self.mutations(), [])
+
+    def test_downgrade_override_allows_rollback(self):
+        rollback_chart = CHART_OLD.replace("1.0.0", "1.0.9")
+        result = self.run_script({"chart": CHART_NEW, "landed": rollback_chart}, env={"BUMP_ALLOW_DOWNGRADE": "1"},
+                                 args=(CHART, "1.0.9", "web"))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.count("pr create"), 1)
+
+    def test_incomparable_chart_version_fails_without_mutation(self):
+        chart = CHART_OLD.replace('"1.0.0"', '"snapshot"')
+        result = self.run_script({"chart": chart}, args=(CHART, "1.1.0", "web"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot compare", result.stderr)
+        self.assertEqual(self.mutations(), [])
+
+    def test_incomparable_requested_version_fails_without_mutation(self):
+        result = self.run_script({}, args=(CHART, "nightly", "web"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot compare", result.stderr)
+        self.assertIn("nightly", result.stderr)
+        self.assertEqual(self.mutations(), [])
+
+    def test_incomparable_open_bump_version_fails_without_mutation(self):
+        result = self.run_script({"open_pr_versions": ["unknown"]}, args=(CHART, "1.1.0", "web"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("cannot compare", result.stderr)
         self.assertEqual(self.mutations(), [])
 
     def test_requires_deployments_repo_and_credentials(self):
