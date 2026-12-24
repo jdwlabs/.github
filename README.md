@@ -56,7 +56,7 @@ The three scheduled workflows run here and only here — they read other reposit
     app-private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 ```
 
-Optional inputs: `checks-timeout` (900 s), `verify-timeout` (600 s, `0` skips), `dry-run` (`true` shows the diff and stops) and `verify-only` (`true` mints a token, reads the deployments repo and stops, so a caller can preflight its credentials before it tags or pushes images; chart, version and project may then be omitted). Chart path, version, project name and repository are validated against narrow patterns before any API call. The App needs contents and pull-request write on the deployments repo and must be installed there; never pass `GITHUB_TOKEN`. The script is [`tools/bump-app-version.sh`](tools/bump-app-version.sh), tested by `tools-tests.yml`.
+Optional inputs: `checks-timeout` (900 s), `verify-timeout` (600 s, `0` skips), `dry-run` (`true` shows the diff and stops), `verify-only` (`true` mints a token, reads the deployments repo and stops, so a caller can preflight its credentials before it tags or pushes images; chart, version and project may then be omitted), and `allow-downgrade` (`true` explicitly permits a rollback). By default, the action compares semantic versions against the chart on the current deployments `main` and any open bump pull requests; older or incomparable versions fail before opening or updating a pull request. Chart path, version, project name and repository are validated against narrow patterns before any API call. The App needs contents and pull-request write on the deployments repo and must be installed there; never pass `GITHUB_TOKEN`. The script is [`tools/bump-app-version.sh`](tools/bump-app-version.sh), tested by `tools-tests.yml`.
 
 ## Org configuration
 
