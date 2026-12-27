@@ -20,7 +20,7 @@ The lab is run to the standard a paying customer's workloads would need: bare-me
 
 **What "done" means here:**
 
-- Every change ships through a reviewed, green-CI pull request. Nothing is pushed directly to `main`.
+- Changes ship through pull requests with green CI. Nothing is pushed directly to `main`.
 - A GitOps change isn't done at green CI; it's done when ArgoCD reports the workload **Synced + Healthy** against the live cluster.
 - Docs are code: paths and structure claimed in a README must resolve in the repo, or it's a bug, not a typo to shrug off.
 
