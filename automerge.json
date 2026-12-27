@@ -22,6 +22,14 @@
       "matchDepTypes": ["devDependencies"],
       "matchUpdateTypes": ["major"],
       "automerge": true
+    },
+    {
+      "description": "Digest-only updates of GitHub Actions wait for a review. The version stays the same while the commit behind its tag changed, which is also what a hijacked tag looks like, and pull request checks never run the actions a release job uses: the new code would first run with the release credentials. They get a group of their own, because one update that may not merge by itself holds back every other update in its pull request.",
+      "matchManagers": ["github-actions"],
+      "matchUpdateTypes": ["digest"],
+      "groupName": "github actions digests",
+      "groupSlug": "github-actions-digests",
+      "automerge": false
     }
   ]
 }
