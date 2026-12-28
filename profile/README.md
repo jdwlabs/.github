@@ -1,6 +1,6 @@
 # jdwlabs
 
-Self-hosted platform engineering lab: Kubernetes infrastructure, a GitOps platform, and the applications that run on it.
+JDWLabs is a one-person lab that builds and runs real infrastructure and software, with AI agents doing most of the authoring, and shows how the work is done.
 
 ![Kubernetes](https://img.shields.io/badge/Kubernetes-326CE5?logo=kubernetes&logoColor=white)
 ![ArgoCD](https://img.shields.io/badge/ArgoCD-EF7B4D?logo=argo&logoColor=white)
