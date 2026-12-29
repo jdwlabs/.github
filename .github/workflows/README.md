@@ -345,7 +345,8 @@ merge — GitHub keeps it — which is why this check gates on that instead.
 | Commit with a merged pull request | Passes. |
 | Commit with only an open or closed-unmerged pull request | Fails. That describes a proposal, not what landed. |
 | Commit with no pull request at all | Fails, with the commit URL and its committer. |
-| Over 100 commits in the window | Fails. 100 is the GraphQL page cap, so the job refuses to grade the portion that fitted; shorten `days` or page the query. |
+| Over 100 commits in the window | Read page by page (100 is the GraphQL page size) and graded only once every page is in. |
+| Window cannot be read to the end | Fails: a page errors, another page is announced without a new cursor, or 20 pages are not enough. Nothing partial is reported as a pass. |
 | API read error | Fails. A transient error would otherwise yield an empty node list and a green tick over a branch nothing inspected. |
 | Quiet repository, no commits in the window | Passes. Nothing landed, so there is nothing unattributed. |
 

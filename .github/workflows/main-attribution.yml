@@ -62,14 +62,14 @@ jobs:
           echo
 
           cat > query.graphql <<'GRAPHQL'
-          query($owner: String!, $name: String!, $since: GitTimestamp!) {
+          query($owner: String!, $name: String!, $since: GitTimestamp!, $after: String) {
             repository(owner: $owner, name: $name) {
               defaultBranchRef {
                 name
                 target {
                   ... on Commit {
-                    history(since: $since, first: 100) {
-                      pageInfo { hasNextPage }
+                    history(since: $since, first: 100, after: $after) {
+                      pageInfo { hasNextPage endCursor }
                       nodes {
                         oid
                         messageHeadline
@@ -87,49 +87,84 @@ jobs:
           }
           GRAPHQL
 
+          # Far above a normal window; bounds the loop if the API never reports
+          # a last page.
+          max_pages=20
+
           findings=0
           scanned=0
           inspected=0
 
           for repo in ${REPOS}; do
             inspected=$((inspected + 1))
-            # Failure to read is not a pass. Left unchecked, a transient API
-            # error yields an empty node list, zero findings, and a green tick
-            # over a branch nothing ever looked at.
-            if ! result=$(gh api graphql \
-              -F owner=jdwlabs -F name="${repo}" -F since="${since}" \
-              -F query=@query.graphql); then
-              echo "::error::Cannot read the history of jdwlabs/${repo} — refusing to report a pass without inspecting it."
-              exit 1
-            fi
+            # Findings and counts are held until the last page has been read, so
+            # no repository is ever graded on part of its window.
+            cursor=''
+            page=0
+            count=0
+            unattributed=''
+            while :; do
+              page=$((page + 1))
+              if [ "${page}" -gt "${max_pages}" ]; then
+                echo "::error::jdwlabs/${repo} still has commits after ${max_pages} pages — refusing to report a pass over part of the window."
+                echo "Re-run with a shorter 'days' input, or raise max_pages."
+                exit 1
+              fi
 
-            branch=$(printf '%s' "${result}" | jq -r '.data.repository.defaultBranchRef.name // empty')
-            if [ -z "${branch}" ]; then
-              echo "::error::jdwlabs/${repo} reported no default branch — the query returned a shape this job cannot interpret."
-              exit 1
-            fi
+              after=()
+              if [ -n "${cursor}" ]; then
+                after=(-f after="${cursor}")
+              fi
 
-            truncated=$(printf '%s' "${result}" | jq -r '.data.repository.defaultBranchRef.target.history.pageInfo.hasNextPage')
-            count=$(printf '%s' "${result}" | jq -r '.data.repository.defaultBranchRef.target.history.nodes | length')
+              # Failure to read is not a pass. Left unchecked, a transient API
+              # error yields an empty node list, zero findings, and a green tick
+              # over a branch nothing ever looked at.
+              if ! result=$(gh api graphql \
+                -F owner=jdwlabs -F name="${repo}" -F since="${since}" \
+                "${after[@]}" -F query=@query.graphql); then
+                echo "::error::Cannot read page ${page} of the history of jdwlabs/${repo} — refusing to report a pass without inspecting it."
+                exit 1
+              fi
 
-            # 100 is the page cap, not a limit on the window. More than that in
-            # seven days is worth saying out loud rather than quietly grading
-            # the portion that happened to fit.
-            if [ "${truncated}" = "true" ]; then
-              echo "::error::jdwlabs/${repo} has more than 100 commits on ${branch} within the window — refusing to report a pass over part of it."
-              echo "Re-run with a shorter 'days' input, or page the query, so every commit in the window is inspected."
-              exit 1
-            fi
+              branch=$(printf '%s' "${result}" | jq -r '.data.repository.defaultBranchRef.name // empty')
+              if [ -z "${branch}" ]; then
+                echo "::error::jdwlabs/${repo} reported no default branch — the query returned a shape this job cannot interpret."
+                exit 1
+              fi
 
-            # A commit counts as attributed when at least one pull request it
-            # is associated with actually merged. An open or closed-unmerged
-            # association is not attribution: it describes a proposal, not the
-            # thing that landed.
-            unattributed=$(printf '%s' "${result}" | jq -r '
-              .data.repository.defaultBranchRef.target.history.nodes[]
-              | select([.associatedPullRequests.nodes[].state] | index("MERGED") | not)
-              | [.oid, .committedDate, (.author.name // "unknown"), .messageHeadline]
-              | @tsv')
+              history=$(printf '%s' "${result}" | jq -c '.data.repository.defaultBranchRef.target.history')
+              if ! printf '%s' "${history}" | jq -e '(.nodes | type == "array") and (.pageInfo.hasNextPage | type == "boolean")' >/dev/null; then
+                echo "::error::jdwlabs/${repo} returned no readable history — the query returned a shape this job cannot interpret."
+                exit 1
+              fi
+
+              page_count=$(printf '%s' "${history}" | jq -r '.nodes | length')
+              count=$((count + page_count))
+
+              # A commit counts as attributed when at least one pull request it
+              # is associated with actually merged. An open or closed-unmerged
+              # association is not attribution: it describes a proposal, not the
+              # thing that landed.
+              page_unattributed=$(printf '%s' "${history}" | jq -r '
+                .nodes[]
+                | select([.associatedPullRequests.nodes[].state] | index("MERGED") | not)
+                | [.oid, .committedDate, (.author.name // "unknown"), .messageHeadline]
+                | @tsv')
+              if [ -n "${page_unattributed}" ]; then
+                unattributed+="${page_unattributed}"$'\n'
+              fi
+
+              if [ "$(printf '%s' "${history}" | jq -r '.pageInfo.hasNextPage')" = "false" ]; then
+                break
+              fi
+
+              next=$(printf '%s' "${history}" | jq -r '.pageInfo.endCursor // empty')
+              if [ -z "${next}" ] || [ "${next}" = "${cursor}" ]; then
+                echo "::error::jdwlabs/${repo} reported another page without a new cursor — refusing to report a pass over part of the window."
+                exit 1
+              fi
+              cursor=${next}
+            done
 
             scanned=$((scanned + count))
 
