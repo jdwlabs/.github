@@ -158,8 +158,8 @@ the previous run so a steady count does not read the same as a count with new
 highs, carries its state on a workflow artifact to avoid a weekly bookkeeping
 commit, and edits one pinned issue rather than appending snapshots.
 `main-attribution.yml` refuses to report a pass it did not actually inspect —
-an API read failure and a truncated page both exit non-zero rather than
-reporting zero findings. `audit-admin-bypass.yml` consults every ruleset
+an API read failure and a history it cannot page to the end both exit non-zero
+rather than reporting zero findings. `audit-admin-bypass.yml` consults every ruleset
 covering the ref and is explicit that its agent-authorship heuristic has false
 positives and negatives.
 
