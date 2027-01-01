@@ -124,7 +124,10 @@ Five behaviours worth knowing:
   parsed, matched against the live ruleset, and diffed before the first `PUT`
   or `POST` fires; any refusal aborts the run before it writes anything. A run
   that stopped halfway through would leave some repositories reconciled and
-  others not, which is the state hardest to notice and hardest to undo.
+  others not, which is the state hardest to notice and hardest to undo. A read
+  that fails for any reason other than "404 not found" on an id aborts it too,
+  as do two exports that would write the same ruleset or end with the same
+  name. A write that fails stops the run and lists what was and was not applied.
 - **`--dry-run` diffs against live, not just against the last apply.** It pulls
   the ruleset currently in force and shows a unified diff of what would change,
   so it also catches drift nobody applied — an export that already matches live
