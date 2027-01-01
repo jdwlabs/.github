@@ -56,7 +56,9 @@ if mode == "garbage":
     sys.exit(0)
 
 if listing:
-    pages = live if "--paginate" in args else live[:1]
+    omit = os.environ.get("OMIT", "").split()
+    pages = [r for r in live if str(r["id"]) not in omit]
+    pages = pages if "--paginate" in args else pages[:1]
     for rule in pages or [None]:
         print(json.dumps([rule] if rule else []))
     if mode == "broken":
@@ -232,6 +234,49 @@ class ApplyRulesets(unittest.TestCase):
     def test_org_policy_is_not_a_ruleset(self):
         self.export("org-policy.json", {"owner": "o"})
         self.assert_writes([f"PUT {RULESETS}/1", f"PUT {RULESETS}/2"])
+
+    def test_list_that_lacks_a_ruleset_just_read_stops(self):
+        self.export("b.json", rule("Third"))
+        for args in ((), ("--dry-run",)):
+            self.assert_stops("the list is incomplete", *args, OMIT="1")
+
+    def test_incomplete_or_failed_list_before_a_rename_stops(self):
+        self.export("b.json", rule("Other", 2))
+        self.assert_stops("the list is incomplete", OMIT="1")
+        self.assert_stops("could not list", LIST="server")
+
+    def test_list_entry_without_a_source_type_stops(self):
+        del self.live[1]["source_type"]
+        self.export("b.json", rule("Second"))
+        self.assert_stops("could not list")
+
+    def test_ids_written_as_fractions_are_one_id(self):
+        self.export("b.json", '{"id":1.0,"target":"branch","name":"Copy"}')
+        self.assert_stops("would both PUT")
+        self.export("b.json", '{"id":2.0,"target":"branch","name":"Second","enforcement":"active",'
+                              '"source_type":"Repository","rules":[]}')
+        self.assert_writes([f"PUT {RULESETS}/1", f"PUT {RULESETS}/2"])
+
+    def test_id_that_is_not_a_positive_whole_number_stops(self):
+        for bad in ("1.5", "0", "-2", "1e300"):
+            with self.subTest(bad=bad):
+                self.export("b.json", '{"id":%s,"target":"branch","name":"Second"}' % bad)
+                self.assert_stops("positive whole number")
+
+    def test_new_file_taking_a_renamed_rulesets_old_name_says_two_runs(self):
+        for new_file in ("0.json", "c.json"):
+            with self.subTest(new_file=new_file):
+                self.export("b.json", rule("Other", 2))
+                self.export(new_file, rule("Second"))
+                self.assert_stops("Do it in two runs: first with " + new_file)
+                (self.tmp / "sets" / new_file).unlink()
+        self.assert_writes([f"PUT {RULESETS}/1", f"PUT {RULESETS}/2"])
+
+    def test_rename_onto_a_ruleset_no_file_manages_stops(self):
+        self.live.append(rule("Unmanaged", 3))
+        self.export("b.json", rule("unmanaged", 2))
+        for args in ((), ("--dry-run",)):
+            self.assert_stops("no file manages it", *args)
 
 
 class ApplyOptions(unittest.TestCase):
