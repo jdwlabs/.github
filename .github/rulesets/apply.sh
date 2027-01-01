@@ -43,6 +43,10 @@
 # name, two files that would write the same ruleset, and two files that end
 # with one name where either creates or renames. Names are compared without
 # regard to case; a live name that differs only in case stops the run as well.
+# So does a rename onto a live ruleset that no file manages, and a new file that
+# takes the name another file is renaming away from: do that in two runs. An id
+# must be a positive whole number, and the list of live rulesets, read before one
+# is matched by name or renamed, must hold every ruleset that was read by id.
 #
 # A write that fails stops the run, and so does Ctrl-C. What was written before
 # stays written, and the message lists it and what is left.
@@ -190,28 +194,86 @@ read_ruleset() {
   die "could not read ruleset $id of $repo: $(cat "$WORK/err"). Nothing was written."
 }
 
-# Sets LIVE_ID to the id of the repository's own ruleset of that name, or to
-# nothing when there is none. Not run in a subshell, so that die ends the run.
-find_by_name() {
-  local repo=$1 name=$2 list="$WORK/list"
+# Reads the repository's rulesets into LIVE_LIST, once per repository. Not run in a
+# subshell, so that die ends the run.
+declare -A LIST_OF=()
+list_rulesets() {
+  local repo=$1
+  LIVE_LIST=${LIST_OF[$repo]:-}
+  [ -z "$LIVE_LIST" ] || return 0
+  LIVE_LIST="$WORK/list.${#LIST_OF[@]}"
   # Every page: a name missing from a partial list would be created twice.
-  gh api --paginate "repos/$repo/rulesets?includes_parents=false&per_page=100" >"$list" 2>"$WORK/err" \
+  gh api --paginate "repos/$repo/rulesets?includes_parents=false&per_page=100" >"$LIVE_LIST" 2>"$WORK/err" \
     || die "could not list the rulesets of $repo: $(cat "$WORK/err"). Nothing was written."
   jq -es 'length > 0 and all(.[]; type == "array"
-      and all(.[]; (.id | type) == "number" and (.name | type) == "string"))' "$list" >/dev/null 2>&1 \
+      and all(.[]; (.id | type) == "number" and (.name | type) == "string"
+                   and (.source_type | type) == "string"))' "$LIVE_LIST" >/dev/null 2>&1 \
     || die "could not list the rulesets of $repo: the answer is empty or is not a list of rulesets. Nothing was written."
+  LIST_OF[$repo]=$LIVE_LIST
+}
+
+# Sets LIVE_ID to the id of the repository's own ruleset of that name, or to
+# nothing when there is none.
+find_by_name() {
+  local repo=$1 name=$2
+  list_rulesets "$repo"
   # shellcheck disable=SC2016  # $n is a jq binding
   local same='add | map(select((.name | ascii_downcase) == ($n | ascii_downcase) and .source_type == "Repository"))'
-  LIVE_ID=$(jq -rs --arg n "$name" "$same"' | map(.id | tostring) | join(" ")' "$list")
+  LIVE_ID=$(jq -rs --arg n "$name" "$same"' | map(.id | floor | tostring) | join(" ")' "$LIVE_LIST")
   LIVE_ID=${LIVE_ID%$'\r'}
   [[ $LIVE_ID != *" "* ]] \
     || die "$repo has more than one ruleset named \"$name\" (ids $LIVE_ID), so which one to write is unknown. Nothing was written."
-  [ -z "$LIVE_ID" ] || jq -es --arg n "$name" "$same"' | .[0].name == $n' "$list" >/dev/null \
+  [ -z "$LIVE_ID" ] || jq -es --arg n "$name" "$same"' | .[0].name == $n' "$LIVE_LIST" >/dev/null \
     || die "$repo has a ruleset (id $LIVE_ID) whose name differs from \"$name\" only in case. Nothing was written."
 }
 
+# What one directory's plan says about the live rulesets, checked against the
+# list once every file has been read.
+check_against_list() {
+  local repo=$1 id
+  [ -n "${LIST_OF[$repo]:-}" ] || [ ${#RENAMES[@]} -gt 0 ] || return 0
+  list_rulesets "$repo"
+  local listed
+  listed=" $(jq -rs 'add | map(.id | floor | tostring) | join(" ")' "$LIVE_LIST") "
+  listed=${listed//$'\r'/}
+  for id in "${!MANAGED[@]}"; do
+    [[ $listed == *" $id "* ]] \
+      || die "${MANAGED[$id]}: ruleset $id of $repo was read, but the list of live rulesets does not have it, so the list is incomplete. Nothing was written."
+  done
+  local new_name other
+  for id in "${!RENAMES[@]}"; do
+    new_name=${RENAMES[$id]}
+    while IFS= read -r other; do
+      other=${other%$'\r'}
+      [ -z "$other" ] || [ -n "${MANAGED[$other]:-}" ] \
+        || die "${MANAGED[$id]}: renaming to \"$new_name\" would leave $repo with two rulesets of that name: ruleset $other has it and no file manages it. Nothing was written."
+    done < <(jq -rs --arg n "$new_name" \
+      'add[] | select((.name | ascii_downcase) == ($n | ascii_downcase)) | .id | floor' "$LIVE_LIST")
+  done
+}
+
+# Refuses two files that would write one ruleset. When one renames it by id and
+# the other, matched only by name, takes the name it is leaving, says how to get
+# there. Two files with one id are a mistake, not that.
+refuse_shared_target() {
+  local first=$1 first_by=$2 first_to=$3 second=$4 second_by=$5 second_to=$6 from=$7 endpoint=$8
+  local renamer="" taker to
+  if [ "$first_by" = id ] && [ "$second_by" = name ]; then
+    renamer=$first to=$first_to taker=$second
+  elif [ "$second_by" = id ] && [ "$first_by" = name ]; then
+    renamer=$second to=$second_to taker=$first
+  fi
+  if [ -n "$renamer" ] && [ "${from,,}" != "${to,,}" ]; then
+    die "$renamer renames the ruleset \"$from\" to \"$to\", and $taker takes the name \"$from\". Do it in two runs: first with $taker moved out of the directory, then with it back. Nothing was written."
+  fi
+  die "$second and $first would both PUT $endpoint. Nothing was written."
+}
+
 # What each planned write targets, so that no two files share one.
-declare -A PLANNED=()
+declare -A PLANNED=() PLANNED_BY=() PLANNED_TO=()
+# For the directory being planned: the file that writes each id, and the new name
+# of each id that is renamed.
+declare -A MANAGED=() RENAMES=()
 # Per repository and lower-cased name: the first file with it, and whether that
 # file creates it, renames to it or keeps it.
 declare -A NAMED_BY=() NAMED_KIND=()
@@ -219,6 +281,7 @@ declare -A NAMED_BY=() NAMED_KIND=()
 plan_dir_for_repo() {
   local repo=$1 dir=$2
   [ -d "$dir" ] || die "$dir: not a directory"
+  MANAGED=() RENAMES=()
 
   local found=no file
   for file in "$dir"/*.json; do
@@ -240,11 +303,13 @@ plan_dir_for_repo() {
     # A jq that ends lines with CRLF would leave the CR on the value, and nothing
     # would then match what GitHub holds.
     name=$(jq -r '.name // empty' "$file"); name=${name%$'\r'}
-    id=$(jq -r '.id // empty' "$file"); id=${id%$'\r'}
+    jq -e '.id == null or (.id | type == "number" and . > 0 and . == floor
+        and . <= 9007199254740991)' "$file" >/dev/null 2>&1 \
+      || die "${file}: \"id\" is not a positive whole number"
+    # floor: 1 and 1.0 are one ruleset.
+    id=$(jq -r '.id // empty | floor' "$file"); id=${id%$'\r'}
     source=$(jq -r '.source // empty' "$file"); source=${source%$'\r'}
     [ -n "$name" ] || die "${file}: has a \"target\" but no \"name\" — it cannot be matched against anything live"
-    jq -e '.id == null or (.id | type == "number")' "$file" >/dev/null 2>&1 \
-      || die "${file}: \"id\" is not a number"
 
     # Refusing rather than skipping: a broadcast that silently dropped the
     # exports it should not have applied would report a clean run over a
@@ -273,11 +338,16 @@ plan_dir_for_repo() {
 
     local kind=create
     if [ "$method" = PUT ]; then
-      [ -z "${PLANNED[$endpoint]:-}" ] \
-        || die "${file##*/} and ${PLANNED[$endpoint]} would both PUT $endpoint (\"$name\"). Nothing was written."
-      PLANNED[$endpoint]=${file##*/}
       local live_name
       live_name=$(jq -r '.name // ""' "$live"); live_name=${live_name%$'\r'}
+      [ -z "${PLANNED[$endpoint]:-}" ] \
+        || refuse_shared_target "${PLANNED[$endpoint]}" "${PLANNED_BY[$endpoint]}" "${PLANNED_TO[$endpoint]}" \
+          "${file##*/}" "${match%% *}" "$name" "$live_name" "$endpoint"
+      PLANNED[$endpoint]=${file##*/}
+      PLANNED_BY[$endpoint]=${match%% *}
+      PLANNED_TO[$endpoint]=$name
+      MANAGED[${endpoint##*/}]=${file##*/}
+      [ "$live_name" = "$name" ] || RENAMES[${endpoint##*/}]=$name
       kind=keep
       [ "$live_name" = "$name" ] || kind=rename
     fi
@@ -317,6 +387,8 @@ plan_dir_for_repo() {
     PLAN_DIFF+=("$diff")
     PLAN_WEAKENS+=("$weakens")
   done
+
+  check_against_list "$repo"
 
   # An empty directory is not a clean run. Nothing was applied and the caller
   # would otherwise read the exit code as everything being in place.

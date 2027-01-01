@@ -127,7 +127,10 @@ Five behaviours worth knowing:
   others not, which is the state hardest to notice and hardest to undo. A read
   that fails for any reason other than "404 not found" on an id aborts it too,
   as do two exports that would write the same ruleset or end with the same
-  name. A write that fails stops the run and lists what was and was not applied.
+  name, a rename onto a live ruleset no export manages, and a list of live
+  rulesets that lacks one just read. A write that fails stops the run and lists
+  what was and was not applied. To give a new export the name another one is
+  renaming away from, apply the rename first and add the new export afterwards.
 - **`--dry-run` diffs against live, not just against the last apply.** It pulls
   the ruleset currently in force and shows a unified diff of what would change,
   so it also catches drift nobody applied — an export that already matches live
