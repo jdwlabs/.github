@@ -29,6 +29,6 @@ jobs:
         # PyYAML behaviour change cannot pass here and fail there.
         run: pip install PyYAML==6.0.3
       - name: Lint the shell tools
-        run: shellcheck tools/*.sh
+        run: shellcheck tools/*.sh .github/rulesets/apply.sh
       - name: Unit-test the shared tools
         run: python3 -m unittest discover -s tools/tests -t tools/tests -v

@@ -36,6 +36,18 @@
 # ids this file does not carry idempotent — without it, a second "Baseline"
 # would be created alongside the existing one.
 #
+# Only GitHub answering "404 not found" for an id moves on to the name, and only
+# a complete list without that name leads to a create. Any other failed or
+# unusable read stops the run before the first write, because guessing would
+# decide between overwriting and creating. So do two live rulesets with one
+# name, two files that would write the same ruleset, and two files that end
+# with one name where either creates or renames. Names are compared without
+# regard to case; a live name that differs only in case stops the run as well.
+#
+# A write that fails stops the run, and so does Ctrl-C. What was written before
+# stays written, and the message lists it and what is left.
+#
+#
 # The whole run is planned before anything is written: every file is parsed,
 # every target resolved and every export diffed against the ruleset in force,
 # and any refusal aborts before the first write. A run that stopped halfway
@@ -94,6 +106,13 @@ repo_from_origin() {
   printf '%s\n' "$url" | sed -E 's#^.*github\.com[:/]##; s#\.git$##'
 }
 
+# A value that looks like an option is one: taken as a value, a --dry-run would
+# be swallowed and the run would be real.
+need_value() {
+  local option=$1 count=$2 value=$3 what=$4
+  [[ $count -ge 2 && -n $value && $value != -* ]] || die "$option needs $what. Nothing was changed."
+}
+
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=yes ;;
@@ -101,19 +120,22 @@ while [ $# -gt 0 ]; do
     --all) ALL=yes ;;
     --allow-weakening) ALLOW_WEAKENING=yes ;;
     --repo)
-      [ $# -ge 2 ] || die "--repo needs an <owner>/<repo> argument"
+      need_value "$1" $# "${2-}" "an <owner>/<repo> argument"
       REPOS+=("$2"); shift ;;
     --dir)
-      [ $# -ge 2 ] || die "--dir needs a directory argument"
+      need_value "$1" $# "${2-}" "a directory argument"
       APPLY_DIR="$2"; shift ;;
     --workspace)
-      [ $# -ge 2 ] || die "--workspace needs a directory argument"
+      need_value "$1" $# "${2-}" "a directory argument"
       WORKSPACE="$2"; shift ;;
     -h|--help) usage; exit 0 ;;
     *) die "unknown argument: $1 (try --help)" ;;
   esac
   shift
 done
+
+# Ignored otherwise, and the run would write to this checkout's repository.
+[ -z "$WORKSPACE" ] || [ "$ALL" = yes ] || die "--workspace only works with --all. Nothing was changed."
 
 command -v gh >/dev/null 2>&1 || die "gh is not installed"
 command -v jq >/dev/null 2>&1 || die "jq is not installed"
@@ -155,6 +177,45 @@ weakening_filter='
     ][]
 '
 
+# Returns 1 only when GitHub says there is no such ruleset. Every other failure
+# ends the run here.
+read_ruleset() {
+  local repo=$1 id=$2 out=$3
+  if gh api "repos/$repo/rulesets/$id" >"$out" 2>"$WORK/err"; then
+    jq -es --argjson id "$id" 'length == 1 and .[0].id == $id' "$out" >/dev/null 2>&1 \
+      || die "could not read ruleset $id of $repo: the answer is empty or is not that ruleset. Nothing was written."
+    return 0
+  fi
+  ! grep -q '(HTTP 404)' "$WORK/err" || return 1
+  die "could not read ruleset $id of $repo: $(cat "$WORK/err"). Nothing was written."
+}
+
+# Sets LIVE_ID to the id of the repository's own ruleset of that name, or to
+# nothing when there is none. Not run in a subshell, so that die ends the run.
+find_by_name() {
+  local repo=$1 name=$2 list="$WORK/list"
+  # Every page: a name missing from a partial list would be created twice.
+  gh api --paginate "repos/$repo/rulesets?includes_parents=false&per_page=100" >"$list" 2>"$WORK/err" \
+    || die "could not list the rulesets of $repo: $(cat "$WORK/err"). Nothing was written."
+  jq -es 'length > 0 and all(.[]; type == "array"
+      and all(.[]; (.id | type) == "number" and (.name | type) == "string"))' "$list" >/dev/null 2>&1 \
+    || die "could not list the rulesets of $repo: the answer is empty or is not a list of rulesets. Nothing was written."
+  # shellcheck disable=SC2016  # $n is a jq binding
+  local same='add | map(select((.name | ascii_downcase) == ($n | ascii_downcase) and .source_type == "Repository"))'
+  LIVE_ID=$(jq -rs --arg n "$name" "$same"' | map(.id | tostring) | join(" ")' "$list")
+  LIVE_ID=${LIVE_ID%$'\r'}
+  [[ $LIVE_ID != *" "* ]] \
+    || die "$repo has more than one ruleset named \"$name\" (ids $LIVE_ID), so which one to write is unknown. Nothing was written."
+  [ -z "$LIVE_ID" ] || jq -es --arg n "$name" "$same"' | .[0].name == $n' "$list" >/dev/null \
+    || die "$repo has a ruleset (id $LIVE_ID) whose name differs from \"$name\" only in case. Nothing was written."
+}
+
+# What each planned write targets, so that no two files share one.
+declare -A PLANNED=()
+# Per repository and lower-cased name: the first file with it, and whether that
+# file creates it, renames to it or keeps it.
+declare -A NAMED_BY=() NAMED_KIND=()
+
 plan_dir_for_repo() {
   local repo=$1 dir=$2
   [ -d "$dir" ] || die "$dir: not a directory"
@@ -163,22 +224,27 @@ plan_dir_for_repo() {
   for file in "$dir"/*.json; do
     [ -e "$file" ] || continue
 
-    jq -e . "$file" >/dev/null 2>&1 || die "${file}: not valid JSON"
+    # -s so that an empty or half-written file is not passed over as "no target".
+    jq -es 'length == 1 and (.[0] | type == "object")' "$file" >/dev/null 2>&1 \
+      || die "${file}: not valid JSON"
 
-    # A ruleset export always carries `target`; anything else in this directory
-    # (org-policy.json above all) is configuration, not a ruleset to apply.
+    # The one file here that is configuration. Anything else without a `target`
+    # is a broken export, and skipping it would report a clean run.
+    [ "${file##*/}" != org-policy.json ] || continue
     local target
-    target=$(jq -r '.target // empty' "$file")
-    if [ -z "$target" ]; then
-      continue
-    fi
+    target=$(jq -r '.target // empty' "$file"); target=${target%$'\r'}
+    [ -n "$target" ] || die "${file}: no \"target\", so it is not a ruleset export. Nothing was written."
     found=yes
 
     local name id source
-    name=$(jq -r '.name // empty' "$file")
-    id=$(jq -r '.id // empty' "$file")
-    source=$(jq -r '.source // empty' "$file")
+    # A jq that ends lines with CRLF would leave the CR on the value, and nothing
+    # would then match what GitHub holds.
+    name=$(jq -r '.name // empty' "$file"); name=${name%$'\r'}
+    id=$(jq -r '.id // empty' "$file"); id=${id%$'\r'}
+    source=$(jq -r '.source // empty' "$file"); source=${source%$'\r'}
     [ -n "$name" ] || die "${file}: has a \"target\" but no \"name\" — it cannot be matched against anything live"
+    jq -e '.id == null or (.id | type == "number")' "$file" >/dev/null 2>&1 \
+      || die "${file}: \"id\" is not a number"
 
     # Refusing rather than skipping: a broadcast that silently dropped the
     # exports it should not have applied would report a clean run over a
@@ -191,18 +257,37 @@ plan_dir_for_repo() {
     local live="$WORK/live.$slot.json"
     local method endpoint match verdict="" diff="" weakens=""
 
-    if [ -n "$id" ] && gh api "repos/$repo/rulesets/$id" >"$live" 2>/dev/null; then
+    if [ -n "$id" ] && read_ruleset "$repo" "$id" "$live"; then
       method=PUT; endpoint="repos/$repo/rulesets/$id"; match="id $id"
     else
-      local live_id
-      live_id=$(gh api "repos/$repo/rulesets" 2>/dev/null \
-        | jq -r --arg n "$name" 'map(select(.name == $n and .source_type == "Repository")) | .[0].id // empty') || live_id=""
-      if [ -n "$live_id" ] && gh api "repos/$repo/rulesets/$live_id" >"$live" 2>/dev/null; then
-        method=PUT; endpoint="repos/$repo/rulesets/$live_id"; match="name \"$name\" (id $live_id)"
+      find_by_name "$repo" "$name"
+      if [ -n "$LIVE_ID" ]; then
+        read_ruleset "$repo" "$LIVE_ID" "$live" \
+          || die "ruleset $LIVE_ID of $repo is listed as \"$name\" but reading it says not found. Nothing was written."
+        method=PUT; endpoint="repos/$repo/rulesets/$LIVE_ID"; match="name \"$name\" (id $LIVE_ID)"
       else
         method=POST; endpoint="repos/$repo/rulesets"; match="no live ruleset named \"$name\""
         rm -f "$live"
       fi
+    fi
+
+    local kind=create
+    if [ "$method" = PUT ]; then
+      [ -z "${PLANNED[$endpoint]:-}" ] \
+        || die "${file##*/} and ${PLANNED[$endpoint]} would both PUT $endpoint (\"$name\"). Nothing was written."
+      PLANNED[$endpoint]=${file##*/}
+      local live_name
+      live_name=$(jq -r '.name // ""' "$live"); live_name=${live_name%$'\r'}
+      kind=keep
+      [ "$live_name" = "$name" ] || kind=rename
+    fi
+
+    local name_key="$repo ${name,,}"
+    if [ -z "${NAMED_BY[$name_key]:-}" ]; then
+      NAMED_BY[$name_key]=${file##*/}
+      NAMED_KIND[$name_key]=$kind
+    elif [ "$kind" != keep ] || [ "${NAMED_KIND[$name_key]}" != keep ]; then
+      die "${NAMED_BY[$name_key]} and ${file##*/} would leave $repo with two rulesets named \"$name\". Nothing was written."
     fi
 
     if [ "$method" = POST ]; then
@@ -244,8 +329,8 @@ if [ "$ALL" = yes ]; then
   [ -n "$WORKSPACE" ] || die "--all needs --workspace <dir>, the parent directory holding a checkout of each repository"
   [ -f "$POLICY" ] || die "$POLICY: not found — --all reads the repository list from it"
 
-  owner=$(jq -r '.owner' "$POLICY")
-  mapfile -t names < <(jq -r '.repos[]' "$POLICY")
+  owner=$(jq -r '.owner' "$POLICY"); owner=${owner%$'\r'}
+  mapfile -t names < <(jq -r '.repos[]' "$POLICY" | sed 's/\r$//')
   [ ${#names[@]} -gt 0 ] || die "$POLICY declares no repositories"
 
   for short in "${names[@]}"; do
@@ -296,7 +381,6 @@ fi
 changes=0
 creates=0
 unchanged=0
-failed=()
 current=""
 
 for i in "${!PLAN_REPO[@]}"; do
@@ -330,18 +414,49 @@ for i in "${!PLAN_REPO[@]}"; do
 
 done
 
+# The plan entries still to be written, and how far the writing has got.
+pending=()
+done_count=0
+writing=no
+
+label() { printf '  %s  %s (%s)\n' "${PLAN_REPO[$1]}" "${PLAN_FILE[$1]##*/}" "${PLAN_METHOD[$1]}"; }
+
+stop_half_done() {
+  local i next=$done_count
+  {
+    echo "apply.sh: $1"
+    echo "applied:"
+    for i in "${pending[@]:0:done_count}"; do label "$i"; done
+    [ "$done_count" -gt 0 ] || echo "  none"
+    if [ "$writing" = yes ]; then
+      # A write that timed out may still have reached GitHub.
+      echo "unknown, check on GitHub before re-running:"
+      label "${pending[$next]}"
+      next=$((next + 1))
+    fi
+    echo "not applied:"
+    for i in "${pending[@]:next}"; do label "$i"; done
+    [ "$next" -lt ${#pending[@]} ] || echo "  none"
+  } >&2
+  exit 1
+}
+
 if [ "$DRY_RUN" = no ]; then
   printf '\n-- applying\n'
   for i in "${!PLAN_REPO[@]}"; do
-    [ "${PLAN_VERDICT[$i]}" != unchanged ] || continue
-    payload=$(jq "$STRIP_READONLY" "${PLAN_FILE[$i]}")
-    if printf '%s' "$payload" | gh api -X "${PLAN_METHOD[$i]}" "${PLAN_ENDPOINT[$i]}" --input - >/dev/null; then
-      printf '   ok    %s  %s (%s)\n' "${PLAN_REPO[$i]}" "${PLAN_FILE[$i]##*/}" "${PLAN_METHOD[$i]}"
-    else
-      printf '   FAIL  %s  %s (%s)\n' "${PLAN_REPO[$i]}" "${PLAN_FILE[$i]##*/}" "${PLAN_METHOD[$i]}"
-      failed+=("${PLAN_REPO[$i]} ${PLAN_FILE[$i]##*/}")
-    fi
+    [ "${PLAN_VERDICT[$i]}" = unchanged ] || pending+=("$i")
   done
+  trap 'stop_half_done interrupted' INT TERM HUP
+  for i in "${pending[@]}"; do
+    payload=$(jq "$STRIP_READONLY" "${PLAN_FILE[$i]}")
+    writing=yes
+    printf '%s' "$payload" | gh api -X "${PLAN_METHOD[$i]}" "${PLAN_ENDPOINT[$i]}" --input - >/dev/null \
+      || stop_half_done "a write failed"
+    done_count=$((done_count + 1))
+    writing=no
+    printf '   ok    %s  %s (%s)\n' "${PLAN_REPO[$i]}" "${PLAN_FILE[$i]##*/}" "${PLAN_METHOD[$i]}"
+  done
+  trap - INT TERM HUP
 fi
 
 printf '\n'
@@ -352,8 +467,3 @@ if [ "$DRY_RUN" = yes ]; then
 fi
 
 echo "applied: $changes changed, $creates created, $unchanged left alone"
-if [ ${#failed[@]} -gt 0 ]; then
-  printf 'FAILED on %d export(s) — the run is half-applied and these repositories are not reconciled:\n' "${#failed[@]}"
-  printf '  %s\n' "${failed[@]}"
-  exit 1
-fi
